@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import base64
+import uuid
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
@@ -32,12 +35,12 @@ HISTORY_LIMIT = 10
 
 class ChatHistoryItem(BaseModel):
     role: str = Field(..., description="user | assistant")
-    content: str = Field(..., min_length=1)
+    content: str = Field(default="", description="Text zprávy")
 
 
 class ChatRequest(BaseModel):
     user_id: str = Field(..., min_length=1, description="Identifikátor uživatele")
-    message: str = Field(..., min_length=1, description="Zpráva uživatele")
+    message: str = Field(default="", description="Zpráva uživatele")
     mode: str = Field(
         default=ai_engine.REZIM_KREATIVNI,
         description="Kreativní parťák | Striktní Trezor (NotebookLM)",
@@ -50,6 +53,18 @@ class ChatRequest(BaseModel):
         default=None,
         description="Posledních až 10 zpráv konverzace (role/content) z frontendu",
     )
+    thread_id: Optional[str] = Field(
+        default=None,
+        description="ID existujícího vlákna; pokud chybí, vytvoří se nové",
+    )
+    image_base64: Optional[str] = Field(
+        default=None,
+        description="Obrázek v Base64 (čistá data bez data: prefixu)",
+    )
+    image_mime_type: Optional[str] = Field(
+        default=None,
+        description="MIME typ obrázku, např. image/png",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -57,6 +72,38 @@ class ChatResponse(BaseModel):
     mode: str
     reply: str
     welcome: Optional[str] = None
+    thread_id: str
+
+
+class ThreadSummary(BaseModel):
+    thread_id: str
+    title: str
+    updated_at: str
+
+
+class ThreadsResponse(BaseModel):
+    user_id: str
+    threads: list[ThreadSummary]
+
+
+class ThreadMessage(BaseModel):
+    role: str
+    text: str
+    has_image: bool = False
+    timestamp: Optional[str] = None
+
+
+class ThreadDetailResponse(BaseModel):
+    user_id: str
+    thread_id: str
+    title: str
+    updated_at: str
+    messages: list[ThreadMessage]
+
+
+class DeleteThreadResponse(BaseModel):
+    ok: bool
+    thread_id: str
 
 
 class MemoryItem(BaseModel):
@@ -106,9 +153,44 @@ def _normalizuj_history(
         elif role != "user":
             continue
         content = (item.content or "").strip()
-        if not content:
-            continue
         out.append({"role": role, "content": content})
+    return out[-HISTORY_LIMIT:]
+
+
+def _dekoduj_obrazek(
+    image_base64: Optional[str], image_mime_type: Optional[str]
+) -> tuple[Optional[bytes], Optional[str]]:
+    raw = (image_base64 or "").strip()
+    if not raw:
+        return None, None
+    if "," in raw and raw.lower().startswith("data:"):
+        header, raw = raw.split(",", 1)
+        if not image_mime_type and ";" in header:
+            image_mime_type = header[5:].split(";", 1)[0]
+    try:
+        data = base64.b64decode(raw, validate=False)
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Neplatný image_base64: {e}"
+        ) from e
+    if not data:
+        raise HTTPException(status_code=400, detail="Obrázek je prázdný.")
+    mime = (image_mime_type or "image/jpeg").strip() or "image/jpeg"
+    return data, mime
+
+
+def _thread_history_pro_model(messages: list[dict]) -> list[dict]:
+    out = []
+    for msg in messages or []:
+        role = (msg.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        text = (msg.get("text") or msg.get("content") or "").strip()
+        if not text and msg.get("has_image"):
+            text = "[přiložený obrázek]"
+        if not text:
+            continue
+        out.append({"role": role, "content": text, "has_image": bool(msg.get("has_image"))})
     return out[-HISTORY_LIMIT:]
 
 
@@ -116,42 +198,63 @@ def _normalizuj_history(
 def chat(req: ChatRequest, background_tasks: BackgroundTasks):
     user_id = req.user_id.strip().lower()
     mode = ai_engine.normalizuj_rezim(req.mode)
-    message = req.message.strip()
+    message = (req.message or "").strip()
+    image_bytes, image_mime = _dekoduj_obrazek(req.image_base64, req.image_mime_type)
+    has_image = image_bytes is not None
 
     if not user_id:
         raise HTTPException(status_code=400, detail="user_id nesmí být prázdný.")
-    if not message:
-        raise HTTPException(status_code=400, detail="Zpráva nesmí být prázdná.")
+    if not message and not has_image:
+        raise HTTPException(
+            status_code=400, detail="Zpráva nebo obrázek nesmí být prázdné."
+        )
+
+    thread_id = (req.thread_id or "").strip()
+    existujici = None
+    if thread_id:
+        existujici = db.nacti_vlakno(user_id, thread_id)
+        if not existujici:
+            raise HTTPException(status_code=404, detail="Vlákno nebylo nalezeno.")
+    else:
+        thread_id = str(uuid.uuid4())
 
     if user_id not in _chat_histories:
         _chat_histories[user_id] = []
     server_historie = _chat_histories[user_id]
 
-    # Primárně historie z frontendu (multi-turn); jinak serverová záloha
-    client_historie = _normalizuj_history(req.history)
-    if client_historie:
-        historie_pro_model = client_historie
+    if existujici:
+        historie_pro_model = _thread_history_pro_model(existujici.get("messages") or [])
+        thread_messages = list(existujici.get("messages") or [])
+        thread_title = existujici.get("title") or db.nazev_vlakna_z_zpravy(message, has_image)
         print(
-            f"[Chat] history z frontendu: {len(historie_pro_model)} zpráv "
-            f"(user_id={user_id!r})"
+            f"[Chat] pokračuji ve vlákně {thread_id!r} "
+            f"({len(historie_pro_model)} zpráv)"
         )
     else:
-        historie_pro_model = list(server_historie)
-        print(
-            f"[Chat] history ze serveru: {len(historie_pro_model)} zpráv "
-            f"(user_id={user_id!r})"
-        )
+        client_historie = _normalizuj_history(req.history)
+        historie_pro_model = client_historie or list(server_historie)
+        thread_messages = []
+        thread_title = db.nazev_vlakna_z_zpravy(message, has_image)
+        print(f"[Chat] nové vlákno {thread_id!r} title={thread_title!r}")
 
     welcome_msg = None
     je_prvni_zprava = len(historie_pro_model) == 0
     if je_prvni_zprava and user_id not in _welcome_context:
         _welcome_context[user_id] = db.posledni_vzpominky_texty(user_id, limit=10)
         welcome_msg = ai_engine.uvitaci_zprava(user_id)
-        # Uvítání jen do UI / server store — do Gemini multi-turn necpeme jako falešný turn,
-        # pokud frontend ještě nic nemá; předáme ho jako součást system kontextu přes flag
         server_historie.append({"role": "assistant", "content": welcome_msg})
+        if not thread_messages:
+            thread_messages.append(
+                {
+                    "role": "assistant",
+                    "text": welcome_msg,
+                    "has_image": False,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
 
-    server_historie.append({"role": "user", "content": message})
+    user_text = message or ("[přiložený obrázek]" if has_image else "")
+    server_historie.append({"role": "user", "content": user_text})
 
     try:
         reply = ai_engine.zpracuj_zpravu(
@@ -162,6 +265,8 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
             uvitaci_kontext=_welcome_context.get(user_id, []),
             model=req.model,
             je_prvni_zprava=je_prvni_zprava,
+            image_bytes=image_bytes,
+            image_mime_type=image_mime,
         )
     except ai_engine.GeminiVytizeneError as e:
         print(f"❌ DETEKTOVÁNA CHYBA GEMINI API: {type(e).__name__} - {e}")
@@ -177,24 +282,104 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
                 detail=ai_engine.zprava_pro_uzivatele(e),
             )
 
+    now = datetime.now().isoformat(timespec="seconds")
     server_historie.append({"role": "assistant", "content": reply})
-    # Udržuj serverovou zálohu v limitu
     if len(server_historie) > HISTORY_LIMIT + 2:
         _chat_histories[user_id] = server_historie[-(HISTORY_LIMIT + 2) :]
 
-    background_tasks.add_task(
-        ai_engine.uc_se_na_pozadi,
-        message,
-        user_id,
-        req.model,
+    thread_messages.append(
+        {
+            "role": "user",
+            "text": message,
+            "has_image": has_image,
+            "timestamp": now,
+        }
     )
+    thread_messages.append(
+        {
+            "role": "assistant",
+            "text": reply,
+            "has_image": False,
+            "timestamp": now,
+        }
+    )
+    db.uloz_vlakno(user_id, thread_id, thread_title, thread_messages)
+
+    if message:
+        background_tasks.add_task(
+            ai_engine.uc_se_na_pozadi,
+            message,
+            user_id,
+            req.model,
+        )
 
     return ChatResponse(
         user_id=user_id,
         mode=mode,
         reply=reply,
         welcome=welcome_msg,
+        thread_id=thread_id,
     )
+
+
+@app.get("/api/threads", response_model=ThreadsResponse)
+def list_threads(user_id: str = Query(..., min_length=1)):
+    uid = user_id.strip().lower()
+    if not uid:
+        raise HTTPException(status_code=400, detail="user_id nesmí být prázdný.")
+    try:
+        raw = db.nacti_vlakna(uid)
+    except Exception as e:
+        print(f"[API] GET /api/threads chyba: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    threads = [
+        ThreadSummary(
+            thread_id=t["thread_id"],
+            title=t.get("title") or "Nové téma",
+            updated_at=t.get("updated_at") or "",
+        )
+        for t in raw
+    ]
+    return ThreadsResponse(user_id=uid, threads=threads)
+
+
+@app.get("/api/threads/{thread_id}", response_model=ThreadDetailResponse)
+def get_thread(thread_id: str, user_id: str = Query(..., min_length=1)):
+    uid = user_id.strip().lower()
+    tid = (thread_id or "").strip()
+    if not uid or not tid:
+        raise HTTPException(status_code=400, detail="user_id i thread_id jsou povinné.")
+    thread = db.nacti_vlakno(uid, tid)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Vlákno nebylo nalezeno.")
+    messages = [
+        ThreadMessage(
+            role=m.get("role") or "user",
+            text=m.get("text") or "",
+            has_image=bool(m.get("has_image")),
+            timestamp=m.get("timestamp") or None,
+        )
+        for m in (thread.get("messages") or [])
+    ]
+    return ThreadDetailResponse(
+        user_id=uid,
+        thread_id=thread.get("thread_id") or tid,
+        title=thread.get("title") or "Nové téma",
+        updated_at=thread.get("updated_at") or "",
+        messages=messages,
+    )
+
+
+@app.delete("/api/threads/{thread_id}", response_model=DeleteThreadResponse)
+def delete_thread(thread_id: str, user_id: str = Query(..., min_length=1)):
+    uid = user_id.strip().lower()
+    tid = (thread_id or "").strip()
+    if not uid or not tid:
+        raise HTTPException(status_code=400, detail="user_id i thread_id jsou povinné.")
+    ok = db.smaz_vlakno(uid, tid)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Vlákno nebylo nalezeno.")
+    return DeleteThreadResponse(ok=True, thread_id=tid)
 
 
 @app.get("/api/memories", response_model=MemoriesResponse)

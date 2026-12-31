@@ -11,6 +11,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_ROOT / ".env")
 load_dotenv()
 
+import json
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ EMBED_DIM = EMBED_DIM_DEFAULT
 
 MEMORY_TYPE_VECTOR = "vector"
 MEMORY_TYPE_GRAPH = "graph"
+MEMORY_TYPE_CHAT_THREAD = "chat_thread"
 
 DB_MAX_POKUSU = 3
 DB_CEKANI_S = 2
@@ -203,6 +205,11 @@ def _placeholder_vector() -> list[float]:
     return uprav_dimensi_vektoru([1.0] + [0.0] * (EMBED_DIM_DEFAULT - 1))
 
 
+def _nulovy_vektor() -> list[float]:
+    """Nulový vektor délky 768 pro chat_thread záznamy (bez L2 úpravy)."""
+    return [0.0] * EMBED_DIM_DEFAULT
+
+
 def _meta(obj: Any) -> dict:
     if obj is None:
         return {}
@@ -224,8 +231,11 @@ def _payload_memory_type(payload: dict) -> str:
         return MEMORY_TYPE_VECTOR
     if "memory_type" not in payload or payload.get("memory_type") in (None, ""):
         return MEMORY_TYPE_VECTOR
-    if payload.get("memory_type") == MEMORY_TYPE_GRAPH:
+    val = payload.get("memory_type")
+    if val == MEMORY_TYPE_GRAPH:
         return MEMORY_TYPE_GRAPH
+    if val == MEMORY_TYPE_CHAT_THREAD:
+        return MEMORY_TYPE_CHAT_THREAD
     return MEMORY_TYPE_VECTOR
 
 
@@ -308,10 +318,13 @@ def _items_na_zaznamy(items: list, uid: str) -> list[dict]:
         payload = _meta(item)
         if _payload_user_id(payload) != uid:
             continue
+        mtype = _payload_memory_type(payload)
+        # chat_thread není paměťová položka pro Správu paměti / chat kontext
+        if mtype == MEMORY_TYPE_CHAT_THREAD:
+            continue
         text_val = _payload_text(payload)
         if not text_val:
             continue
-        mtype = _payload_memory_type(payload)
         zaznamy.append(
             {
                 "id": _item_id(item),
@@ -554,7 +567,8 @@ def hledej_vzpominky(vektor: list[float], user_id: str, limit: int = 10) -> list
         texts = []
         for hit in _query_hits(res):
             payload = _meta(hit)
-            if _payload_memory_type(payload) == MEMORY_TYPE_GRAPH:
+            mtype = _payload_memory_type(payload)
+            if mtype in (MEMORY_TYPE_GRAPH, MEMORY_TYPE_CHAT_THREAD):
                 continue
             t = _payload_text(payload)
             if t:
@@ -629,7 +643,11 @@ def uloz_trojice(user_id: str, trojice: list[dict]) -> bool:
 def posledni_vzpominky_texty(user_id: str, limit: int = 10) -> list[str]:
     """Poslední vektorové vzpomínky (bez graph) pro uvítací kontext."""
     vse = nacti_vzpominky_uzivatele(user_id)
-    vektory = [z for z in vse if z.get("memory_type") != MEMORY_TYPE_GRAPH]
+    vektory = [
+        z
+        for z in vse
+        if z.get("memory_type") not in (MEMORY_TYPE_GRAPH, MEMORY_TYPE_CHAT_THREAD)
+    ]
 
     def _sort_key(zaznam):
         razitko, _ = rozdel_razitko_a_text(zaznam.get("text", ""))
@@ -681,3 +699,199 @@ def vytvor_graph_point(
             "timestamp": "Graf",
         },
     )
+
+
+def _thread_vector_id(thread_id: str) -> str:
+    return str(thread_id or "").strip()
+
+
+def _parse_messages_json(raw: Any) -> list[dict]:
+    if isinstance(raw, list):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    else:
+        return []
+    out = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        role = (item.get("role") or "").strip().lower()
+        if role in ("assistant", "model", "zrcadlo"):
+            role = "assistant"
+        elif role != "user":
+            continue
+        text = item.get("text")
+        if text is None:
+            text = item.get("content") or ""
+        out.append(
+            {
+                "role": role,
+                "text": str(text),
+                "has_image": bool(item.get("has_image")),
+                "timestamp": str(item.get("timestamp") or ""),
+            }
+        )
+    return out
+
+
+def _thread_z_item(item: Any) -> Optional[dict]:
+    payload = _meta(item)
+    if _payload_memory_type(payload) != MEMORY_TYPE_CHAT_THREAD:
+        return None
+    thread_id = str(payload.get("thread_id") or _item_id(item) or "").strip()
+    if not thread_id:
+        return None
+    return {
+        "id": _item_id(item) or thread_id,
+        "thread_id": thread_id,
+        "user_id": _payload_user_id(payload),
+        "title": str(payload.get("title") or "Nové téma"),
+        "updated_at": str(payload.get("updated_at") or ""),
+        "messages": _parse_messages_json(payload.get("messages_json")),
+    }
+
+
+def nacti_vlakna(user_id: str) -> list[dict]:
+    """Seznam chat_thread záznamů uživatele, nejnovější první."""
+    uid = normalizuj_user_id(user_id)
+    if not uid:
+        return []
+    try:
+        vse = s_opakovanim(_range_vsechny, popisek="range threads")
+    except Exception as e:
+        print(f"[Threads] range SELHAL user_id={uid!r}: {type(e).__name__}: {e}")
+        return []
+
+    vlakna = []
+    for item in vse:
+        thread = _thread_z_item(item)
+        if not thread or thread.get("user_id") != uid:
+            continue
+        vlakna.append(
+            {
+                "thread_id": thread["thread_id"],
+                "title": thread["title"],
+                "updated_at": thread["updated_at"],
+            }
+        )
+
+    def _sort_key(t):
+        raw = t.get("updated_at") or ""
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            return datetime.min
+
+    vlakna.sort(key=_sort_key, reverse=True)
+    print(f"[Threads] list user_id={uid!r} count={len(vlakna)}")
+    return vlakna
+
+
+def nacti_vlakno(user_id: str, thread_id: str) -> Optional[dict]:
+    """Načte jedno vlákno (včetně messages). None pokud neexistuje / cizí user."""
+    uid = normalizuj_user_id(user_id)
+    tid = _thread_vector_id(thread_id)
+    if not uid or not tid:
+        return None
+    try:
+        fetched = s_opakovanim(
+            lambda: get_index().fetch(ids=[tid], include_metadata=True),
+            popisek="fetch thread",
+        )
+        hits = fetched if isinstance(fetched, list) else []
+        if hits and hits[0] is not None:
+            thread = _thread_z_item(hits[0])
+            if thread and thread.get("user_id") == uid:
+                return thread
+    except Exception as e:
+        print(f"[Threads] fetch {tid!r} selhalo: {type(e).__name__}: {e}")
+
+    # Fallback: range, pokud id v indexu není shodné s thread_id
+    try:
+        vse = s_opakovanim(_range_vsechny, popisek="range thread fallback")
+        for item in vse:
+            thread = _thread_z_item(item)
+            if (
+                thread
+                and thread.get("user_id") == uid
+                and thread.get("thread_id") == tid
+            ):
+                return thread
+    except Exception as e:
+        print(f"[Threads] fallback range SELHAL: {type(e).__name__}: {e}")
+    return None
+
+
+def uloz_vlakno(
+    user_id: str,
+    thread_id: str,
+    title: str,
+    messages: list[dict],
+) -> bool:
+    """Uloží / přepíše chat_thread v Upstash (nulový vektor 768)."""
+    uid = normalizuj_user_id(user_id)
+    tid = _thread_vector_id(thread_id)
+    if not uid or not tid:
+        return False
+
+    updated_at = datetime.now().isoformat(timespec="seconds")
+    bezpecne_zpravy = _parse_messages_json(messages)
+    metadata = {
+        "memory_type": MEMORY_TYPE_CHAT_THREAD,
+        "user_id": uid,
+        "thread_id": tid,
+        "title": (title or "Nové téma")[:45],
+        "updated_at": updated_at,
+        "messages_json": json.dumps(bezpecne_zpravy, ensure_ascii=False),
+    }
+
+    def _uloz():
+        get_index().upsert(vectors=[(tid, _nulovy_vektor(), metadata)])
+        return True
+
+    try:
+        s_opakovanim(_uloz, popisek="upsert thread")
+        print(
+            f"[Threads] UPSERT OK user_id={uid!r} thread_id={tid!r} "
+            f"msgs={len(bezpecne_zpravy)} title={metadata['title']!r}"
+        )
+        return True
+    except Exception as e:
+        print(
+            f"[Threads] UPSERT SELHAL user_id={uid!r} thread_id={tid!r}: "
+            f"{type(e).__name__}: {e}"
+        )
+        return False
+
+
+def smaz_vlakno(user_id: str, thread_id: str) -> bool:
+    """Smaže chat_thread, jen pokud patří danému user_id."""
+    uid = normalizuj_user_id(user_id)
+    thread = nacti_vlakno(uid, thread_id)
+    if not thread:
+        return False
+    vid = thread.get("id") or thread.get("thread_id")
+    try:
+        s_opakovanim(
+            lambda: get_index().delete(ids=[str(vid)]),
+            popisek="delete thread",
+        )
+        print(f"[Threads] DELETE OK user_id={uid!r} thread_id={thread_id!r}")
+        return True
+    except Exception as e:
+        print(
+            f"[Threads] DELETE SELHAL user_id={uid!r} thread_id={thread_id!r}: "
+            f"{type(e).__name__}: {e}"
+        )
+        return False
+
+
+def nazev_vlakna_z_zpravy(message: str, has_image: bool = False) -> str:
+    text = (message or "").strip().replace("\n", " ")
+    if not text:
+        text = "Obrázek" if has_image else "Nové téma"
+    return text[:45]

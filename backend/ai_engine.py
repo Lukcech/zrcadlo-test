@@ -110,27 +110,38 @@ def sestav_gemini_contents(
     historie_chatu: list[dict],
     aktualni_zprava: str,
     limit: int = 10,
+    image_bytes: Optional[bytes] = None,
+    image_mime_type: Optional[str] = None,
 ) -> list:
     """
     Multi-turn contents pro Gemini API (role user/model).
     Historie = předchozí zprávy; aktuální zpráva je poslední user turn.
+    Volitelně přidá obrázek jako multimodální část.
     """
     contents: list = []
     for msg in (historie_chatu or [])[-limit:]:
         role_raw = (msg.get("role") or "").strip().lower()
-        text = (msg.get("content") or "").strip()
+        text = (msg.get("content") or msg.get("text") or "").strip()
+        if not text and msg.get("has_image"):
+            text = "[přiložený obrázek]"
         if not text:
             continue
         gemini_role = "user" if role_raw == "user" else "model"
         contents.append(
             types.Content(role=gemini_role, parts=[types.Part.from_text(text=text)])
         )
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=(aktualni_zprava or "").strip())],
-        )
-    )
+
+    parts = []
+    text = (aktualni_zprava or "").strip()
+    if text:
+        parts.append(types.Part.from_text(text=text))
+    if image_bytes:
+        mime = (image_mime_type or "image/jpeg").strip() or "image/jpeg"
+        parts.append(types.Part.from_bytes(data=image_bytes, mime_type=mime))
+        print(f"[Gemini] Přiložen obrázek mime={mime!r} bytes={len(image_bytes)}")
+    if not parts:
+        parts.append(types.Part.from_text(text="(uživatel poslal obrázek bez textu)"))
+    contents.append(types.Content(role="user", parts=parts))
     return contents
 
 
@@ -316,8 +327,9 @@ def ziskej_embedding(text: str) -> list[float]:
 def ziskej_kontext(dotaz: str, user_id: str) -> tuple[list[str], list[str]]:
     """Načte vektorové vzpomínky + graf. Při rate-limitu vrátí prázdný kontext."""
     vektory_text: list[str] = []
+    embed_text = (dotaz or "").strip() or "obrázek"
     try:
-        vektor = ziskej_embedding(dotaz)
+        vektor = ziskej_embedding(embed_text)
         vektory_text = db.hledej_vzpominky(vektor, user_id, limit=10)
     except Exception as e:
         loguj_gemini_chybu(e)
@@ -513,6 +525,8 @@ def generuj_odpoved(
     uvitaci_kontext: Optional[list[str]] = None,
     model: Optional[str] = None,
     je_prvni_zprava: bool = False,
+    image_bytes: Optional[bytes] = None,
+    image_mime_type: Optional[str] = None,
 ) -> str:
     rezim = normalizuj_rezim(rezim)
     teplota = teplota_pro_rezim(rezim)
@@ -561,10 +575,17 @@ GRAFOVÉ VAZBY:
 Časová razítka ve vzpomínkách mají tvar [DD.MM.YYYY HH:MM] — ber je v potaz.
 """
 
-    contents = sestav_gemini_contents(historie_chatu, dotaz, limit=10)
+    contents = sestav_gemini_contents(
+        historie_chatu,
+        dotaz,
+        limit=10,
+        image_bytes=image_bytes,
+        image_mime_type=image_mime_type,
+    )
     print(
         f"[Gemini] multi-turn turns={len(contents)} "
-        f"historie={len(historie_chatu)} prvni={je_prvni_zprava}"
+        f"historie={len(historie_chatu)} prvni={je_prvni_zprava} "
+        f"image={bool(image_bytes)}"
     )
     return generuj_text_s_retry_a_fallback(
         contents,
@@ -582,6 +603,8 @@ def zpracuj_zpravu(
     uvitaci_kontext: Optional[list[str]] = None,
     model: Optional[str] = None,
     je_prvni_zprava: bool = False,
+    image_bytes: Optional[bytes] = None,
+    image_mime_type: Optional[str] = None,
     **kwargs,
 ) -> str:
     """Chat pipeline: kontext → multi-turn odpověď.
@@ -610,6 +633,8 @@ def zpracuj_zpravu(
         uvitaci_kontext=uvitaci_kontext,
         model=model,
         je_prvni_zprava=je_prvni_zprava or len(historie) == 0,
+        image_bytes=image_bytes,
+        image_mime_type=image_mime_type,
     )
 
 
