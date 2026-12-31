@@ -214,7 +214,11 @@ def chat(req: ChatRequest, background_tasks: BackgroundTasks):
     if thread_id:
         existujici = db.nacti_vlakno(user_id, thread_id)
         if not existujici:
-            raise HTTPException(status_code=404, detail="Vlákno nebylo nalezeno.")
+            print(
+                f"[Chat] thread_id={thread_id!r} v DB není — založím vlákno "
+                f"s aktuální zprávou (user_id={user_id!r})",
+                flush=True,
+            )
     else:
         thread_id = str(uuid.uuid4())
 

@@ -200,14 +200,17 @@ def rozdel_razitko_a_text(text: str) -> tuple[str, str]:
     return "—", text
 
 
+def _jednotkovy_vektor() -> list[float]:
+    """
+    Platný jednotkový vektor délky 768 pro záznamy bez reálného embeddingu
+    (chat_thread, graph). Upstash COSINE odmítá nulový vektor.
+    """
+    return [1.0] + [0.0] * (EMBED_DIM_DEFAULT - 1)
+
+
 def _placeholder_vector() -> list[float]:
-    """Stabilní ne-nulový vektor délky 768 pro graph body."""
-    return uprav_dimensi_vektoru([1.0] + [0.0] * (EMBED_DIM_DEFAULT - 1))
-
-
-def _nulovy_vektor() -> list[float]:
-    """Nulový vektor délky 768 pro chat_thread záznamy (bez L2 úpravy)."""
-    return [0.0] * EMBED_DIM_DEFAULT
+    """Alias: jednotkový vektor pro graph body bez embeddingu."""
+    return _jednotkovy_vektor()
 
 
 def _meta(obj: Any) -> dict:
@@ -705,6 +708,13 @@ def _thread_vector_id(thread_id: str) -> str:
     return str(thread_id or "").strip()
 
 
+def thread_storage_id(user_id: str, thread_id: str) -> str:
+    """Stabilní Upstash ID vlákna: thread:{user_id}:{thread_id}."""
+    uid = normalizuj_user_id(user_id)
+    tid = _thread_vector_id(thread_id)
+    return f"thread:{uid}:{tid}"
+
+
 def _parse_messages_json(raw: Any) -> list[dict]:
     if isinstance(raw, list):
         data = raw
@@ -791,38 +801,52 @@ def nacti_vlakna(user_id: str) -> list[dict]:
     return vlakna
 
 
+def _fetch_thread_by_ids(ids: list[str], uid: str) -> Optional[dict]:
+    """Přímý fetch podle Upstash ID — nezávislý na vektorovém search."""
+    wanted = [i for i in ids if i]
+    if not wanted:
+        return None
+    fetched = s_opakovanim(
+        lambda: get_index().fetch(ids=wanted, include_metadata=True),
+        popisek="fetch thread",
+    )
+    hits = fetched if isinstance(fetched, list) else []
+    for hit in hits:
+        if hit is None:
+            continue
+        thread = _thread_z_item(hit)
+        if thread and thread.get("user_id") == uid:
+            return thread
+    return None
+
+
 def nacti_vlakno(user_id: str, thread_id: str) -> Optional[dict]:
-    """Načte jedno vlákno (včetně messages). None pokud neexistuje / cizí user."""
+    """Načte jedno vlákno přes index.fetch. None pokud neexistuje / cizí user."""
     uid = normalizuj_user_id(user_id)
     tid = _thread_vector_id(thread_id)
     if not uid or not tid:
         return None
+    storage_id = thread_storage_id(uid, tid)
     try:
-        fetched = s_opakovanim(
-            lambda: get_index().fetch(ids=[tid], include_metadata=True),
-            popisek="fetch thread",
+        # Nové ID + zpětná kompatibilita se starým záznamem pod holým thread_id
+        thread = _fetch_thread_by_ids([storage_id, tid], uid)
+        if thread:
+            print(
+                f"[Threads] FETCH OK user_id={uid!r} thread_id={tid!r} "
+                f"storage_id={thread.get('id')!r}",
+                flush=True,
+            )
+            return thread
+        print(
+            f"[Threads] FETCH miss user_id={uid!r} thread_id={tid!r} "
+            f"ids={[storage_id, tid]!r}",
+            flush=True,
         )
-        hits = fetched if isinstance(fetched, list) else []
-        if hits and hits[0] is not None:
-            thread = _thread_z_item(hits[0])
-            if thread and thread.get("user_id") == uid:
-                return thread
     except Exception as e:
-        print(f"[Threads] fetch {tid!r} selhalo: {type(e).__name__}: {e}")
-
-    # Fallback: range, pokud id v indexu není shodné s thread_id
-    try:
-        vse = s_opakovanim(_range_vsechny, popisek="range thread fallback")
-        for item in vse:
-            thread = _thread_z_item(item)
-            if (
-                thread
-                and thread.get("user_id") == uid
-                and thread.get("thread_id") == tid
-            ):
-                return thread
-    except Exception as e:
-        print(f"[Threads] fallback range SELHAL: {type(e).__name__}: {e}")
+        print(
+            f"[Threads] fetch {storage_id!r} selhalo: {type(e).__name__}: {e}",
+            flush=True,
+        )
     return None
 
 
@@ -832,12 +856,13 @@ def uloz_vlakno(
     title: str,
     messages: list[dict],
 ) -> bool:
-    """Uloží / přepíše chat_thread v Upstash (nulový vektor 768)."""
+    """Uloží / přepíše chat_thread v Upstash (jednotkový vektor 768)."""
     uid = normalizuj_user_id(user_id)
     tid = _thread_vector_id(thread_id)
     if not uid or not tid:
         return False
 
+    storage_id = thread_storage_id(uid, tid)
     updated_at = datetime.now().isoformat(timespec="seconds")
     bezpecne_zpravy = _parse_messages_json(messages)
     metadata = {
@@ -848,22 +873,25 @@ def uloz_vlakno(
         "updated_at": updated_at,
         "messages_json": json.dumps(bezpecne_zpravy, ensure_ascii=False),
     }
+    vector = _jednotkovy_vektor()
 
     def _uloz():
-        get_index().upsert(vectors=[(tid, _nulovy_vektor(), metadata)])
-        return True
+        return get_index().upsert(vectors=[(storage_id, vector, metadata)])
 
     try:
-        s_opakovanim(_uloz, popisek="upsert thread")
+        vysledek = s_opakovanim(_uloz, popisek="upsert thread")
         print(
             f"[Threads] UPSERT OK user_id={uid!r} thread_id={tid!r} "
-            f"msgs={len(bezpecne_zpravy)} title={metadata['title']!r}"
+            f"storage_id={storage_id!r} msgs={len(bezpecne_zpravy)} "
+            f"title={metadata['title']!r} result={vysledek!r}",
+            flush=True,
         )
         return True
     except Exception as e:
         print(
-            f"[Threads] UPSERT SELHAL user_id={uid!r} thread_id={tid!r}: "
-            f"{type(e).__name__}: {e}"
+            f"[Threads] UPSERT SELHAL user_id={uid!r} thread_id={tid!r} "
+            f"storage_id={storage_id!r}: {type(e).__name__}: {e}",
+            flush=True,
         )
         return False
 
@@ -874,13 +902,24 @@ def smaz_vlakno(user_id: str, thread_id: str) -> bool:
     thread = nacti_vlakno(uid, thread_id)
     if not thread:
         return False
-    vid = thread.get("id") or thread.get("thread_id")
+    ids = []
+    for candidate in (
+        thread.get("id"),
+        thread_storage_id(uid, thread_id),
+        _thread_vector_id(thread_id),
+    ):
+        cid = str(candidate or "").strip()
+        if cid and cid not in ids:
+            ids.append(cid)
     try:
         s_opakovanim(
-            lambda: get_index().delete(ids=[str(vid)]),
+            lambda: get_index().delete(ids=ids),
             popisek="delete thread",
         )
-        print(f"[Threads] DELETE OK user_id={uid!r} thread_id={thread_id!r}")
+        print(
+            f"[Threads] DELETE OK user_id={uid!r} thread_id={thread_id!r} ids={ids!r}",
+            flush=True,
+        )
         return True
     except Exception as e:
         print(
