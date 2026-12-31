@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from typing import Any, Optional
-from uuid import UUID
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -77,19 +76,14 @@ class DeleteMemoryResponse(BaseModel):
     memory_id: str
 
 
-def _parse_point_id(memory_id: str) -> Any:
-    """Qdrant očekává UUID objekt nebo int."""
-    try:
-        return UUID(memory_id)
-    except ValueError:
-        if memory_id.isdigit():
-            return int(memory_id)
-        return memory_id
+def _parse_point_id(memory_id: str) -> str:
+    """Upstash Vector používá string ID."""
+    return str(memory_id)
 
 
 @app.on_event("startup")
 def startup() -> None:
-    # Připraví Qdrant Cloud (nebo lokální path) — graf i vektory žijí v Qdrantu
+    # Připraví Upstash Vector — graf i vektory žijí v indexu
     db.init_graph_db()
 
 

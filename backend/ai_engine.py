@@ -287,7 +287,7 @@ def generuj_text_s_retry_a_fallback(
 def ziskej_embedding(text: str) -> list[float]:
     """
     Vektorový otisk přes gemini-embedding-001.
-    Dimense = rozměr Qdrant kolekce (typicky 768, Matryoshka output_dimensionality).
+    Dimense = 768 (Matryoshka output_dimensionality pro Upstash Vector).
     """
     client = get_genai_client()
     cilova = db.cilova_dimenze()
@@ -347,7 +347,7 @@ def uvitaci_zprava(user_id: str) -> str:
 
 
 def uc_se_z_zpravy(zprava: str, user_id: str, model: Optional[str] = None) -> None:
-    """Extrahuje fakta a ukládá je do Qdrantu + SQLite grafu (s podrobným logováním)."""
+    """Extrahuje fakta a ukládá je do Upstash Vector (vector + graph, s logováním)."""
     uid = (user_id or "").strip().lower()
     model_name = vyber_model(model)
     print(f"[Paměť] Extrakce start user_id={uid!r} model={model_name}")
@@ -437,17 +437,17 @@ Zpráva:
                 ok = db.uloz_vektory(body, user_id=uid)
                 if ok:
                     print(
-                        f"[Paměť] Qdrant UPSERT OK user_id={uid!r} "
+                        f"[Paměť] Upstash UPSERT OK user_id={uid!r} "
                         f"bodů={len(body)}"
                     )
                 else:
                     print(
-                        f"[Paměť] Qdrant UPSERT NEÚSPĚŠNÝ user_id={uid!r} "
+                        f"[Paměť] Upstash UPSERT NEÚSPĚŠNÝ user_id={uid!r} "
                         f"bodů={len(body)}"
                     )
             except Exception as e:
                 print(
-                    f"[Paměť] Qdrant UPSERT VÝJIMKA user_id={uid!r}: "
+                    f"[Paměť] Upstash UPSERT VÝJIMKA user_id={uid!r}: "
                     f"{type(e).__name__}: {e}"
                 )
         else:
@@ -457,17 +457,17 @@ Zpráva:
         ok_graf = db.uloz_trojice(uid, trojice)
         if ok_graf:
             print(
-                f"[Paměť] Graf Qdrant uložen user_id={uid!r} "
+                f"[Paměť] Graf Upstash uložen user_id={uid!r} "
                 f"triples={len(trojice)}"
             )
         else:
             print(
-                f"[Paměť] Graf Qdrant NEÚSPĚŠNÝ/prázdný user_id={uid!r} "
+                f"[Paměť] Graf Upstash NEÚSPĚŠNÝ/prázdný user_id={uid!r} "
                 f"triples={len(trojice)}"
             )
     except Exception as e:
         print(
-            f"[Paměť] Graf Qdrant SELHAL user_id={uid!r}: "
+            f"[Paměť] Graf Upstash SELHAL user_id={uid!r}: "
             f"{type(e).__name__}: {e}"
         )
 

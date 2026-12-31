@@ -1,6 +1,7 @@
-fastapi
-uvicorn
-google-generativeai
+streamlit
+upstash-vector
 google-genai
-qdrant-client
 python-dotenv
+fastapi
+uvicorn[standard]
+pydantic
